@@ -1,0 +1,703 @@
+#!/usr/bin/env bash
+#
+# winebottle - bottle (prefix) manager for Wine 1.0
+#
+# Each "bottle" is an isolated Wine prefix with its own settings file,
+# so applications with conflicting requirements never interfere.
+#
+# Copyright 2026 Wine 1.0 contributors
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
+set -uo pipefail
+
+WB_VERSION="1.0-build-002"
+
+# ---------------------------------------------------------------------------
+# Locations
+# ---------------------------------------------------------------------------
+
+wb_self="$(readlink -f "${BASH_SOURCE[0]}")"
+if [ -z "${WINE_HOME:-}" ]; then
+    # Installed layout: /opt/wine-1.0/bin/winebottle
+    WINE_HOME="$(dirname "$(dirname "$wb_self")")"
+    [ -x "$WINE_HOME/bin/wine" ] || WINE_HOME=/opt/wine-1.0
+fi
+WINE_BIN="${WINE_BIN:-$WINE_HOME/bin/wine}"
+WINESERVER_BIN="${WINESERVER_BIN:-$WINE_HOME/bin/wineserver}"
+BOTTLES_DIR="${WINEBOTTLE_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/winebottles}"
+APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications/winebottle"
+DEFAULT_FILE="$BOTTLES_DIR/.default"
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+if [ -t 1 ]; then
+    c_bold=$'\e[1m'; c_red=$'\e[31m'; c_green=$'\e[32m'; c_yellow=$'\e[33m'; c_off=$'\e[0m'
+else
+    c_bold=; c_red=; c_green=; c_yellow=; c_off=
+fi
+
+msg()  { printf '%s==>%s %s\n' "$c_green" "$c_off" "$*"; }
+warn() { printf '%swarning:%s %s\n' "$c_yellow" "$c_off" "$*" >&2; }
+die()  { printf '%serror:%s %s\n' "$c_red" "$c_off" "$*" >&2; exit 1; }
+
+valid_name() {
+    [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "invalid bottle name '$1' (use letters, digits, '.', '_' or '-')"
+}
+
+bottle_path() { printf '%s/%s' "$BOTTLES_DIR" "$1"; }
+
+require_bottle() {
+    valid_name "$1"
+    [ -d "$(bottle_path "$1")/prefix" ] || die "bottle '$1' does not exist (see: winebottle list)"
+}
+
+default_bottle() {
+    if [ -f "$DEFAULT_FILE" ]; then cat "$DEFAULT_FILE"; else printf 'default'; fi
+}
+
+require_wine() {
+    [ -x "$WINE_BIN" ] || die "wine not found at $WINE_BIN (set WINE_HOME)"
+}
+
+# Read a key from bottle.conf
+conf_get() {
+    local file; file="$(bottle_path "$1")/bottle.conf"
+    [ -f "$file" ] || return 0
+    sed -n "s/^$2=//p" "$file" | tail -n1
+}
+
+# Set (or replace) a key in bottle.conf
+conf_set() {
+    local file; file="$(bottle_path "$1")/bottle.conf"
+    touch "$file"
+    local tmp="$file.tmp"
+    grep -v "^$2=" "$file" > "$tmp" || true
+    printf '%s=%s\n' "$2" "$3" >> "$tmp"
+    mv "$tmp" "$file"
+}
+
+conf_unset() {
+    local file; file="$(bottle_path "$1")/bottle.conf"
+    [ -f "$file" ] || return 0
+    local tmp="$file.tmp"
+    grep -v "^$2=" "$file" > "$tmp" || true
+    mv "$tmp" "$file"
+}
+
+# Export the environment of a bottle
+bottle_env() {
+    local name="$1" bp; bp="$(bottle_path "$name")"
+    export WINEPREFIX="$bp/prefix"
+    export WINEDEBUG="${WINEDEBUG:-$(conf_get "$name" WINEDEBUG)}"
+    [ -n "$WINEDEBUG" ] || export WINEDEBUG=-all
+    local overrides; overrides="$(conf_get "$name" WINEDLLOVERRIDES)"
+    [ -n "$overrides" ] && export WINEDLLOVERRIDES="$overrides"
+    # Extra user-defined variables: lines starting with "env."
+    if [ -f "$bp/bottle.conf" ]; then
+        while IFS='=' read -r key value; do
+            case "$key" in
+                env.*) export "${key#env.}=$value" ;;
+            esac
+        done < "$bp/bottle.conf"
+    fi
+    export PATH="$WINE_HOME/bin:$PATH"
+}
+
+wine_in() {
+    local name="$1"; shift
+    ( bottle_env "$name"; exec "$WINE_BIN" "$@" )
+}
+
+reg_add() {
+    local name="$1"; shift
+    wine_in "$name" reg add "$@" /f >/dev/null 2>&1 || warn "registry update failed: $*"
+}
+
+wait_server() {
+    ( bottle_env "$1"; "$WINESERVER_BIN" -w ) 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# Settings applied to a bottle
+# ---------------------------------------------------------------------------
+
+set_winver() {
+    case "$2" in
+        win11|win10|win81|win8|win7|vista|winxp64|winxp) ;;
+        *) die "unknown Windows version '$2' (win11, win10, win81, win8, win7, vista, winxp64, winxp)" ;;
+    esac
+    wine_in "$1" winecfg /v "$2" >/dev/null 2>&1 || warn "could not set Windows version"
+    conf_set "$1" winver "$2"
+}
+
+set_renderer() {
+    case "$2" in
+        gl|vulkan|gdi) ;;
+        *) die "renderer must be gl, vulkan or gdi" ;;
+    esac
+    reg_add "$1" 'HKCU\Software\Wine\Direct3D' /v renderer /t REG_SZ /d "$2"
+    conf_set "$1" renderer "$2"
+}
+
+set_desktop() {
+    if [ "$2" = "off" ]; then
+        wine_in "$1" reg delete 'HKCU\Software\Wine\Explorer' /v Desktop /f >/dev/null 2>&1 || true
+        conf_unset "$1" desktop
+    else
+        [[ "$2" =~ ^[0-9]+x[0-9]+$ ]] || die "virtual desktop must be WIDTHxHEIGHT or off"
+        reg_add "$1" 'HKCU\Software\Wine\Explorer' /v Desktop /t REG_SZ /d Default
+        reg_add "$1" 'HKCU\Software\Wine\Explorer\Desktops' /v Default /t REG_SZ /d "$2"
+        conf_set "$1" desktop "$2"
+    fi
+}
+
+set_dpi() {
+    [[ "$2" =~ ^[0-9]+$ ]] && [ "$2" -ge 72 ] && [ "$2" -le 480 ] || die "dpi must be a number from 72 to 480"
+    reg_add "$1" 'HKCU\Control Panel\Desktop' /v LogPixels /t REG_DWORD /d "$2"
+    conf_set "$1" dpi "$2"
+}
+
+set_fontsmoothing() {
+    if [ "$2" = "on" ]; then
+        reg_add "$1" 'HKCU\Control Panel\Desktop' /v FontSmoothing /t REG_SZ /d 2
+        reg_add "$1" 'HKCU\Control Panel\Desktop' /v FontSmoothingType /t REG_DWORD /d 2
+        reg_add "$1" 'HKCU\Control Panel\Desktop' /v FontSmoothingGamma /t REG_DWORD /d 1400
+        reg_add "$1" 'HKCU\Control Panel\Desktop' /v FontSmoothingOrientation /t REG_DWORD /d 1
+    else
+        reg_add "$1" 'HKCU\Control Panel\Desktop' /v FontSmoothing /t REG_SZ /d 0
+    fi
+    conf_set "$1" fontsmoothing "$2"
+}
+
+# ---------------------------------------------------------------------------
+# Desktop font integration
+#
+# Windows programs draw dialogs with "MS Shell Dlg" at 8 pt and menus with
+# the NONCLIENTMETRICS fonts; out of the box Wine maps those to Tahoma at
+# 96 DPI, so text looks smaller and different from the desktop. "fonts
+# system" maps them to the desktop UI font and picks the DPI that makes
+# 8 pt dialog text as large as the desktop's text.
+# ---------------------------------------------------------------------------
+
+# UI fonts of Windows programs that are mapped to the desktop font
+UI_FONTS=("MS Shell Dlg" "MS Shell Dlg 2" "Segoe UI" "Tahoma" "Microsoft Sans Serif" "MS Sans Serif")
+METRIC_FONTS=(CaptionFont SmCaptionFont MenuFont MessageFont StatusFont IconFont)
+
+# Print "FAMILY|SIZE_PT|DPI|BASE_DPI" for the desktop UI font
+system_font() {
+    local desc="" family size base dpi tsf
+    if command -v gsettings >/dev/null; then
+        desc="$(gsettings get org.gnome.desktop.interface font-name 2>/dev/null | tr -d "'")"
+    fi
+    size="${desc##* }"
+    if [[ "$size" =~ ^[0-9]+([.][0-9]+)?$ ]]; then family="${desc% *}"; else family="$desc"; size=10; fi
+    # Resolve style words ("Ubuntu Sans Medium") and missing fonts to a real family
+    if command -v fc-match >/dev/null; then
+        family="$(fc-match -f '%{family[0]}' "${family:-sans-serif}" 2>/dev/null)"
+    fi
+    [ -n "$family" ] || family="DejaVu Sans"
+
+    # Xft.dpi already includes GNOME's text scaling and fractional scaling
+    base="$(xrdb -query 2>/dev/null | awk '/^Xft\.dpi:/ {print $2; exit}')"
+    if ! [[ "$base" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        tsf="$(gsettings get org.gnome.desktop.interface text-scaling-factor 2>/dev/null)"
+        [[ "$tsf" =~ ^[0-9]+([.][0-9]+)?$ ]] || tsf=1
+        base="$(awk -v t="$tsf" 'BEGIN {print 96 * t}')"
+    fi
+    dpi="$(awk -v b="$base" -v s="$size" 'BEGIN {
+        d = int(b * s / 8 + 0.5); if (d < 96) d = 96; if (d > 288) d = 288; print d }')"
+    printf '%s|%s|%s|%s\n' "$family" "$size" "$dpi" "$base"
+}
+
+le32() {
+    local v=$1
+    (( v < 0 )) && v=$(( v + 4294967296 ))
+    printf '%02x,%02x,%02x,%02x' $(( v & 255 )) $(( v >> 8 & 255 )) $(( v >> 16 & 255 )) $(( v >> 24 & 255 ))
+}
+
+# LOGFONTW as .reg hex: height (px at 96 DPI, negative), weight, face name
+logfont_hex() {
+    local height=$1 weight=$2 face=$3 name
+    name="$(printf '%s' "${face:0:31}" | iconv -f UTF-8 -t UTF-16LE | od -An -v -tx1 | tr -s ' \n' ' ')"
+    name="$(printf '%s' "$name" | awk '{ out = ""; for (i = 1; i <= 64; i++) out = out (i > 1 ? "," : "") (i <= NF ? $i : "00"); print out }')"
+    # lfWidth, lfEscapement, lfOrientation = 0; then italic, underline, strikeout,
+    # DEFAULT_CHARSET (1), out precision, clip precision, quality, pitch and family
+    printf 'hex:%s,%s,%s,%s,%s,00,00,00,01,00,00,00,00,%s' \
+        "$(le32 "$height")" "$(le32 0)" "$(le32 0)" "$(le32 0)" "$(le32 "$weight")" "$name"
+}
+
+reg_string() { local s="${1//\\/\\\\}"; printf '"%s"' "${s//\"/\\\"}"; }
+
+# Import a .reg text (UTF-8) in one wine call
+import_reg() {
+    local name="$1" text="$2" file
+    file="$(mktemp --suffix=.reg "${TMPDIR:-/tmp}/winebottle.XXXXXX")"
+    { printf '\xff\xfe'; printf 'Windows Registry Editor Version 5.00\r\n\r\n%s\r\n' "$text" |
+        sed 's/$/\r/; s/\r\r$/\r/' | iconv -f UTF-8 -t UTF-16LE; } > "$file"
+    wine_in "$name" regedit /S "Z:${file//\//\\}" >/dev/null 2>&1 || warn "registry import failed"
+    rm -f "$file"
+}
+
+set_fonts() {
+    local name="$1" mode="$2" reg="" f
+    case "$mode" in
+    system)
+        local info family size dpi base height smoothing type orientation
+        info="$(system_font)"
+        IFS='|' read -r family size dpi base <<< "$info"
+        # Desktop text size in pixels, stored at the 96 DPI reference that
+        # Wine scales to the bottle's DPI
+        height="$(awk -v s="$size" -v b="$base" -v d="$dpi" 'BEGIN {
+            print -int(s * b / 72 * 96 / d + 0.5) }')"
+
+        smoothing=2 type=2 orientation=1
+        case "$(gsettings get org.gnome.desktop.interface font-antialiasing 2>/dev/null)" in
+            *grayscale*) type=1 ;;
+            *none*) smoothing=0 ;;
+        esac
+        case "$(gsettings get org.gnome.desktop.interface font-rgba-order 2>/dev/null)" in
+            *bgr*) orientation=0 ;;
+        esac
+
+        reg+="[HKEY_CURRENT_USER\\Control Panel\\Desktop]"$'\n'
+        reg+="\"LogPixels\"=dword:$(printf '%08x' "$dpi")"$'\n'
+        reg+="\"FontSmoothing\"=\"$smoothing\""$'\n'
+        reg+="\"FontSmoothingType\"=dword:$(printf '%08x' "$type")"$'\n'
+        reg+="\"FontSmoothingOrientation\"=dword:$(printf '%08x' "$orientation")"$'\n'
+        reg+="\"FontSmoothingGamma\"=dword:00000578"$'\n\n'
+        reg+="[HKEY_CURRENT_USER\\Control Panel\\Desktop\\WindowMetrics]"$'\n'
+        for f in "${METRIC_FONTS[@]}"; do
+            local weight=400; [ "$f" = CaptionFont ] && weight=700
+            reg+="\"$f\"=$(logfont_hex "$height" "$weight" "$family")"$'\n'
+        done
+        reg+=$'\n'"[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes]"$'\n'
+        for f in "${UI_FONTS[@]}"; do reg+="\"$f\"=$(reg_string "$family")"$'\n'; done
+        # Wine extension: a default value makes every program render at the
+        # desktop DPI itself instead of being stretched (blurry) from 96 DPI
+        reg+=$'\n'"[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers]"$'\n'
+        reg+="@=\"HIGHDPIAWARE\""$'\n'
+        import_reg "$name" "$reg"
+
+        conf_set "$name" fonts system
+        conf_set "$name" font "$family $size"
+        conf_set "$name" dpi "$dpi"
+        conf_set "$name" fontsmoothing "$([ "$smoothing" = 0 ] && echo off || echo on)"
+        msg "fonts: $family ${size} pt, ${dpi} DPI"
+        ;;
+    wine)
+        reg+="[HKEY_CURRENT_USER\\Control Panel\\Desktop]"$'\n'
+        reg+="\"LogPixels\"=dword:00000060"$'\n\n'
+        reg+="[HKEY_CURRENT_USER\\Control Panel\\Desktop\\WindowMetrics]"$'\n'
+        # The values a new Wine prefix gets from its default theme: Tahoma 9 pt
+        for f in "${METRIC_FONTS[@]}"; do reg+="\"$f\"=$(logfont_hex 9 400 Tahoma)"$'\n'; done
+        reg+=$'\n'"[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes]"$'\n'
+        reg+="\"MS Shell Dlg\"=\"Tahoma\""$'\n'"\"MS Shell Dlg 2\"=\"Tahoma\""$'\n'
+        for f in "Segoe UI" "Tahoma" "Microsoft Sans Serif" "MS Sans Serif"; do reg+="\"$f\"=-"$'\n'; done
+        reg+=$'\n'"[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers]"$'\n'
+        reg+="@=-"$'\n'
+        import_reg "$name" "$reg"
+        conf_set "$name" fonts wine
+        conf_unset "$name" font
+        conf_set "$name" dpi 96
+        ;;
+    *) die "fonts must be system or wine" ;;
+    esac
+}
+
+set_override() {
+    # value: dll=mode, e.g. d3d11=n,b
+    [[ "$2" =~ ^[A-Za-z0-9_.*-]+=[nbd,]*$ ]] || die "override must look like dll=n,b"
+    local dll="${2%%=*}" mode="${2#*=}"
+    if [ -z "$mode" ] || [ "$mode" = "d" ]; then mode=""; fi
+    reg_add "$1" 'HKCU\Software\Wine\DllOverrides' /v "$dll" /t REG_SZ /d "$mode"
+    local current; current="$(conf_get "$1" overrides)"
+    conf_set "$1" overrides "${current:+$current;}$2"
+}
+
+apply_preset() {
+    local name="$1" preset="$2"
+    case "$preset" in
+        default)
+            set_fonts "$name" system
+            ;;
+        gaming)
+            set_fonts "$name" system
+            set_renderer "$name" vulkan
+            # Let games capture the mouse properly in full screen
+            reg_add "$name" 'HKCU\Software\Wine\X11 Driver' /v GrabFullscreen /t REG_SZ /d Y
+            reg_add "$name" 'HKCU\Software\Wine\DirectInput' /v MouseWarpOverride /t REG_SZ /d force
+            ;;
+        office)
+            set_fonts "$name" system
+            set_renderer "$name" gl
+            ;;
+        legacy)
+            set_fonts "$name" wine
+            set_fontsmoothing "$name" off
+            set_winver "$name" win7
+            set_renderer "$name" gl
+            ;;
+        *)
+            die "unknown preset '$preset' (default, gaming, office, legacy)"
+            ;;
+    esac
+    conf_set "$name" preset "$preset"
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+cmd_create() {
+    local name="" winver="win10" preset="default"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --winver) winver="${2:?--winver needs a value}"; shift 2 ;;
+            --preset) preset="${2:?--preset needs a value}"; shift 2 ;;
+            -*) die "unknown option $1" ;;
+            *) name="$1"; shift ;;
+        esac
+    done
+    [ -n "$name" ] || die "usage: winebottle create NAME [--winver VER] [--preset PRESET]"
+    valid_name "$name"
+    require_wine
+    local bp; bp="$(bottle_path "$name")"
+    [ -e "$bp" ] && die "bottle '$name' already exists"
+    mkdir -p "$bp"
+    : > "$bp/bottle.conf"
+    conf_set "$name" created "$(date -Iseconds)"
+    conf_set "$name" WINEDEBUG "-all"
+
+    msg "creating bottle '$name' (this takes a minute the first time)"
+    if ! ( bottle_env "$name"; "$WINE_BIN" wineboot --init >"$bp/create.log" 2>&1 ); then
+        warn "wineboot reported errors, see $bp/create.log"
+    fi
+    wait_server "$name"
+    set_winver "$name" "$winver"
+    apply_preset "$name" "$preset"
+    wait_server "$name"
+    [ -f "$DEFAULT_FILE" ] || printf '%s' "$name" > "$DEFAULT_FILE"
+    msg "bottle '$name' ready: Windows $winver, preset $preset"
+}
+
+cmd_list() {
+    [ -d "$BOTTLES_DIR" ] || { echo "no bottles yet (winebottle create NAME)"; return 0; }
+    local def; def="$(default_bottle)"
+    local found=0
+    printf '%s%-20s %-8s %-8s %-8s %s%s\n' "$c_bold" NAME WINVER PRESET SIZE CREATED "$c_off"
+    for dir in "$BOTTLES_DIR"/*/; do
+        [ -d "$dir/prefix" ] || continue
+        found=1
+        local n; n="$(basename "$dir")"
+        local mark=" "; [ "$n" = "$def" ] && mark="*"
+        printf '%-20s %-8s %-8s %-8s %s\n' "$n$mark" \
+            "$(conf_get "$n" winver)" "$(conf_get "$n" preset)" \
+            "$(du -sh "$dir" 2>/dev/null | cut -f1)" "$(conf_get "$n" created | cut -dT -f1)"
+    done
+    [ $found = 1 ] || echo "no bottles yet (winebottle create NAME)"
+    [ $found = 1 ] && echo "(* = default bottle)"
+}
+
+# Menu entries that Wine (winemenubuilder) writes for installed programs
+# used to run a bare "wine" from PATH, which is missing or a different Wine
+# when this one lives in /opt. Point those of our bottles at our loader.
+# Prints how many files were fixed.
+repair_menus() {
+    local data="${XDG_DATA_HOME:-$HOME/.local/share}" desk prefix_re wine_q fixed=0 f
+    local -a files=()
+    prefix_re="$(printf '%s' "$BOTTLES_DIR/" | sed 's/[][\.*^$]/\\&/g')"
+    wine_q="$(printf '"%s"' "$WINE_BIN" | sed 's/[&\\]/\\&/g')"
+    local pattern="^Exec=env \"WINEPREFIX=${prefix_re}[^\"]*\" wine "
+
+    if [ -d "$data/applications" ]; then
+        while IFS= read -r -d '' f; do files+=("$f"); done < <(
+            grep -rlZ --include='*.desktop' -e "$pattern" "$data/applications" 2>/dev/null)
+    fi
+    # Shortcuts an installer puts on the desktop
+    desk="$(xdg-user-dir DESKTOP 2>/dev/null)"
+    if [ -n "$desk" ] && [ "$desk" != "$HOME" ] && [ -d "$desk" ]; then
+        while IFS= read -r -d '' f; do
+            grep -q -e "$pattern" "$f" 2>/dev/null && files+=("$f")
+        done < <(find "$desk" -maxdepth 1 -name '*.desktop' -print0 2>/dev/null)
+    fi
+    for f in "${files[@]}"; do
+        # \x01 as delimiter: it cannot appear in a path
+        sed -i "s"$'\x01'"\\(${pattern%wine }\\)wine "$'\x01'"\\1${wine_q} "$'\x01' "$f" &&
+            fixed=$((fixed+1))
+    done
+    if [ $fixed -gt 0 ] && command -v update-desktop-database >/dev/null; then
+        update-desktop-database -q "$data/applications" 2>/dev/null || true
+    fi
+    echo "$fixed"
+}
+
+cmd_repair_menus() {
+    local n; n="$(repair_menus)"
+    msg "$n menu entr$([ "$n" = 1 ] && echo y || echo ies) fixed"
+}
+
+cmd_run() {
+    local name="${1:?usage: winebottle run NAME PROGRAM [ARGS...]}"; shift
+    [ $# -ge 1 ] || die "usage: winebottle run NAME PROGRAM [ARGS...]"
+    require_bottle "$name"; require_wine
+    local prog="$1" rc; shift
+    case "${prog,,}" in
+        *.msi) wine_in "$name" msiexec /i "$prog" "$@" ;;
+        *.lnk|*.bat|*.cmd) wine_in "$name" start /unix "$prog" "$@" ;;
+        *) wine_in "$name" "$prog" "$@" ;;
+    esac
+    rc=$?
+    # An installer may have added menu entries in the old format
+    repair_menus >/dev/null
+    return $rc
+}
+
+cmd_open() {
+    # Used by the desktop file: open a Windows file in the default bottle
+    local file="${1:?usage: winebottle open FILE}"
+    local name; name="$(default_bottle)"
+    if [ ! -d "$(bottle_path "$name")/prefix" ]; then
+        cmd_create "$name" >/dev/null
+    fi
+    cmd_run "$name" "$file"
+}
+
+cmd_tool() {
+    local tool="$1" name="${2:-$(default_bottle)}"
+    require_bottle "$name"; require_wine
+    wine_in "$name" "$tool"
+}
+
+cmd_shell() {
+    local name="${1:-$(default_bottle)}"
+    require_bottle "$name"
+    msg "shell for bottle '$name' (WINEPREFIX set, type exit to leave)"
+    ( bottle_env "$name"; exec "${SHELL:-/bin/bash}" )
+}
+
+cmd_kill() {
+    local name="${1:-$(default_bottle)}"
+    require_bottle "$name"
+    ( bottle_env "$name"; "$WINESERVER_BIN" -k ) 2>/dev/null || true
+    msg "all programs in '$name' stopped"
+}
+
+cmd_delete() {
+    local name="${1:?usage: winebottle delete NAME [--yes]}" yes="${2:-}"
+    require_bottle "$name"
+    if [ "$yes" != "--yes" ]; then
+        read -r -p "Delete bottle '$name' and every program in it? [y/N] " ans
+        [[ "$ans" =~ ^[yYsS]$ ]] || { echo "cancelled"; return 0; }
+    fi
+    cmd_kill "$name" >/dev/null
+    rm -rf -- "$(bottle_path "$name")"
+    rm -f "$APPS_DIR/$name"--*.desktop
+    [ "$(default_bottle)" = "$name" ] && rm -f "$DEFAULT_FILE"
+    msg "bottle '$name' deleted"
+}
+
+cmd_default() {
+    if [ $# -eq 0 ]; then default_bottle; echo; return; fi
+    require_bottle "$1"
+    printf '%s' "$1" > "$DEFAULT_FILE"
+    msg "default bottle is now '$1'"
+}
+
+cmd_info() {
+    local name="${1:-$(default_bottle)}"
+    require_bottle "$name"
+    local bp; bp="$(bottle_path "$name")"
+    echo "${c_bold}Bottle:${c_off}  $name"
+    echo "${c_bold}Path:${c_off}    $bp/prefix"
+    echo "${c_bold}C: drive:${c_off} $bp/prefix/drive_c"
+    echo "${c_bold}Size:${c_off}    $(du -sh "$bp" 2>/dev/null | cut -f1)"
+    echo "${c_bold}Settings:${c_off}"
+    sed 's/^/  /' "$bp/bottle.conf"
+}
+
+cmd_set() {
+    local name="${1:?usage: winebottle set NAME KEY VALUE}" key="${2:?missing KEY}" value="${3:?missing VALUE}"
+    require_bottle "$name"; require_wine
+    case "$key" in
+        winver)        set_winver "$name" "$value" ;;
+        renderer)      set_renderer "$name" "$value" ;;
+        desktop)       set_desktop "$name" "$value" ;;
+        dpi)           set_dpi "$name" "$value" ;;
+        fontsmoothing) set_fontsmoothing "$name" "$value" ;;
+        override)      set_override "$name" "$value" ;;
+        preset)        apply_preset "$name" "$value" ;;
+        fonts)         set_fonts "$name" "$value" ;;
+        debug)         conf_set "$name" WINEDEBUG "$value" ;;
+        env)
+            [[ "$value" =~ ^[A-Za-z_][A-Za-z0-9_]*=.*$ ]] || die "env must be KEY=VALUE"
+            conf_set "$name" "env.${value%%=*}" "${value#*=}" ;;
+        *) die "unknown setting '$key' (winver, renderer, desktop, dpi, fonts, fontsmoothing, override, preset, debug, env)" ;;
+    esac
+    wait_server "$name"
+    msg "$key updated for '$name'"
+}
+
+cmd_shortcut() {
+    local name="${1:?usage: winebottle shortcut NAME PROGRAM.exe [LABEL]}" prog="${2:?missing PROGRAM}"
+    require_bottle "$name"
+    local label="${3:-$(basename "${prog%.*}")}"
+    local file_id; file_id="$(printf '%s' "$label" | tr -c 'A-Za-z0-9._-' '_')"
+    mkdir -p "$APPS_DIR"
+    local desktop="$APPS_DIR/$name--$file_id.desktop"
+    cat > "$desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$label
+Comment=Windows application ($name bottle)
+Exec=$WINE_HOME/bin/winebottle run $name "$prog"
+Icon=wine
+Categories=Wine;
+StartupNotify=true
+EOF
+    chmod +x "$desktop"
+    command -v update-desktop-database >/dev/null && update-desktop-database "$(dirname "$APPS_DIR")" 2>/dev/null
+    msg "menu shortcut created: $desktop"
+}
+
+cmd_backup() {
+    local name="${1:?usage: winebottle backup NAME [FILE.tar.gz]}"
+    require_bottle "$name"
+    local out="${2:-$PWD/$name-$(date +%Y%m%d-%H%M%S).winebottle.tar.gz}"
+    cmd_kill "$name" >/dev/null
+    tar -C "$BOTTLES_DIR" -czf "$out" "$name"
+    msg "backup written to $out"
+}
+
+cmd_restore() {
+    local file="${1:?usage: winebottle restore FILE [NEWNAME]}" newname="${2:-}"
+    [ -f "$file" ] || die "no such file: $file"
+    local orig; orig="$(tar -tzf "$file" | head -n1 | cut -d/ -f1)"
+    valid_name "$orig"
+    local name="${newname:-$orig}"; valid_name "$name"
+    [ -e "$(bottle_path "$name")" ] && die "bottle '$name' already exists"
+    mkdir -p "$BOTTLES_DIR"
+    local tmp; tmp="$(mktemp -d "$BOTTLES_DIR/.restore.XXXXXX")"
+    tar -C "$tmp" -xzf "$file"
+    mv "$tmp/$orig" "$(bottle_path "$name")"
+    rmdir "$tmp"
+    msg "bottle '$name' restored"
+}
+
+cmd_doctor() {
+    # --porcelain: one "STATUS<TAB>ID<TAB>LABEL<TAB>HINT" line per check (for the GUI)
+    local porcelain=0; [ "${1:-}" = "--porcelain" ] && porcelain=1
+    local ok=0 bad=0
+    check() {
+        local id="$1" label="$2" test="$3" hint="$4"
+        if eval "$test" >/dev/null 2>&1; then
+            ok=$((ok+1))
+            if [ $porcelain = 1 ]; then printf 'ok\t%s\t%s\t\n' "$id" "$label"
+            else printf '  %s[ok]%s   %s\n' "$c_green" "$c_off" "$label"; fi
+        else
+            bad=$((bad+1))
+            if [ $porcelain = 1 ]; then printf 'warn\t%s\t%s\t%s\n' "$id" "$label" "$hint"
+            else printf '  %s[warn]%s %s -> %s\n' "$c_yellow" "$c_off" "$label" "$hint"; fi
+        fi
+    }
+    # No "grep -q" on a pipe: with pipefail, ldconfig dying of SIGPIPE
+    # after an early match would turn a hit into a failure
+    has_lib() { ldconfig -p 2>/dev/null | grep -F "$1" >/dev/null; }
+    [ $porcelain = 1 ] || echo "${c_bold}winebottle doctor${c_off} (wine at $WINE_HOME)"
+    check wine    "wine binary present"            "[ -x '$WINE_BIN' ]" "reinstall the package"
+    check win64   "64-bit Windows support"          "[ -d '$WINE_HOME/lib/wine/x86_64-windows' ]" "package is incomplete"
+    check wow64   "32-bit Windows support (WoW64)"  "[ -d '$WINE_HOME/lib/wine/i386-windows' ]" "32-bit apps will not run"
+    check vulkan  "Vulkan loader"                   "has_lib libvulkan.so.1" "install libvulkan1 and your GPU's Vulkan driver"
+    check vkdev   "Vulkan device available"         "command -v vulkaninfo && vulkaninfo --summary" "install mesa-vulkan-drivers or the NVIDIA driver (vulkaninfo from vulkan-tools)"
+    check opengl  "OpenGL (GLX)"                    "has_lib libGL.so.1" "install libgl1"
+    check gst     "GStreamer (video in apps)"       "has_lib libgstreamer-1.0.so.0" "install gstreamer1.0-plugins-base/good"
+    check audio   "PulseAudio/PipeWire audio"       "has_lib libpulse.so.0" "install libpulse0 (or pipewire-pulse)"
+    check ntsync  "fast synchronization (ntsync)"   "[ -e /dev/ntsync ]" "kernel 6.14+ with the ntsync module gives better game performance (sudo modprobe ntsync)"
+    check display "display server"                  "[ -n \"\${DISPLAY:-}\${WAYLAND_DISPLAY:-}\" ]" "run from a graphical session"
+    check disk    "free disk space > 5 GB"          "[ \$(df -Pk \"\$HOME\" | awk 'NR==2{print \$4}') -gt 5000000 ]" "free some disk space"
+    [ $porcelain = 1 ] || echo "$ok passed, $bad warnings"
+}
+
+cmd_gui() {
+    local gui; gui="$(dirname "$wb_self")/winebottle-gui"
+    [ -x "$gui" ] || die "graphical manager not found at $gui"
+    exec "$gui" "$@"
+}
+
+usage() {
+    cat <<EOF
+${c_bold}winebottle $WB_VERSION${c_off} - bottle manager for Wine 1.0
+
+Usage: winebottle COMMAND [ARGS]
+
+Bottles
+  create NAME [--winver VER] [--preset P]  create a bottle (presets: default, gaming, office, legacy)
+  list                                     list bottles
+  info [NAME]                              show a bottle's path and settings
+  default [NAME]                           show or set the default bottle
+  delete NAME [--yes]                      delete a bottle
+  backup NAME [FILE]                       archive a bottle to .tar.gz
+  restore FILE [NEWNAME]                   restore a bottle from an archive
+
+Running programs
+  run NAME PROGRAM [ARGS]                  run an .exe, .msi, .bat or .lnk in a bottle
+  open FILE                                run a file in the default bottle
+  shortcut NAME PROGRAM [LABEL]            add the program to the desktop applications menu
+  kill [NAME]                              stop every program in a bottle
+  shell [NAME]                             open a shell with the bottle's environment
+
+Settings  (winebottle set NAME KEY VALUE)
+  winver        win11 win10 win81 win8 win7 vista winxp64 winxp
+  renderer      vulkan | gl | gdi               (Direct3D backend)
+  desktop       WIDTHxHEIGHT | off              (virtual desktop window)
+  dpi           72-480                          (font and UI scaling)
+  fonts         system | wine                   (desktop font and size, or Wine's Tahoma)
+  fontsmoothing on | off
+  override      dll=n,b | dll=b | dll=d         (DLL override)
+  preset        default | gaming | office | legacy
+  debug         WINEDEBUG channels, e.g. +seh,err+all
+  env           KEY=VALUE                       (extra environment variable)
+
+Tools
+  config | regedit | taskmgr | control | explorer [NAME]
+  doctor [--porcelain]                     check that the system is ready
+  repair-menus                             make program menu entries start this Wine
+  gui                                      open the graphical manager
+  version                                  show versions
+
+Bottles live in: $BOTTLES_DIR
+EOF
+}
+
+main() {
+    local cmd="${1:-help}"; [ $# -gt 0 ] && shift
+    case "$cmd" in
+        create)   cmd_create "$@" ;;
+        list|ls)  cmd_list ;;
+        run)      cmd_run "$@" ;;
+        open)     cmd_open "$@" ;;
+        info)     cmd_info "$@" ;;
+        default)  cmd_default "$@" ;;
+        delete|rm) cmd_delete "$@" ;;
+        set)      cmd_set "$@" ;;
+        shortcut) cmd_shortcut "$@" ;;
+        backup)   cmd_backup "$@" ;;
+        restore)  cmd_restore "$@" ;;
+        kill)     cmd_kill "$@" ;;
+        shell)    cmd_shell "$@" ;;
+        config)   cmd_tool winecfg "$@" ;;
+        regedit|taskmgr|control|explorer) cmd_tool "$cmd" "$@" ;;
+        doctor)   cmd_doctor "$@" ;;
+        system-font) system_font ;;
+        repair-menus) cmd_repair_menus ;;
+        gui)      cmd_gui "$@" ;;
+        version|--version)
+            echo "winebottle $WB_VERSION"
+            [ -x "$WINE_BIN" ] && echo "engine: $("$WINE_BIN" --version 2>/dev/null)" ;;
+        help|-h|--help) usage ;;
+        *) usage; exit 1 ;;
+    esac
+}
+
+main "$@"

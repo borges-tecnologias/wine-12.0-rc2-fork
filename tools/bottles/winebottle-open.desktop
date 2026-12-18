@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Wine 1.0 - Run Windows Program
+Name[pt_BR]=Wine 1.0 - Executar programa do Windows
+Comment=Run a Windows program in the default bottle
+Comment[pt_BR]=Executa um programa do Windows na garrafa padrão
+Exec=/opt/wine-1.0/bin/winebottle open %f
+Icon=org.winebottle.Manager
+Terminal=false
+NoDisplay=true
+MimeType=application/x-ms-dos-executable;application/x-msdownload;application/x-msi;application/x-ms-shortcut;application/x-wine-extension-msp;application/vnd.microsoft.portable-executable;
+Categories=Wine;

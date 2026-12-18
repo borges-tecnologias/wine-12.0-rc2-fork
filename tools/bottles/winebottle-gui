@@ -1,0 +1,1275 @@
+#!/usr/bin/env python3
+#
+# winebottle-gui - graphical bottle manager for Wine 1.0
+#
+# A GTK 4 / libadwaita front end. Every change goes through the
+# `winebottle` command line tool, which stays the single source of truth;
+# this program only reads each bottle's bottle.conf and Start Menu.
+#
+# Copyright 2026 Wine 1.0 contributors
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+APP_ID = "org.winebottle.Manager"
+VERSION = "1.0-build-002"
+HERE = Path(__file__).resolve().parent
+
+
+def _find_cli():
+    local = HERE / "winebottle"
+    if local.is_file() and os.access(local, os.X_OK):
+        return str(local)
+    return shutil.which("winebottle") or "winebottle"
+
+
+CLI = _find_cli()
+DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+BOTTLES_DIR = Path(os.environ.get("WINEBOTTLE_HOME") or DATA_HOME / "winebottles")
+APPS_DIR = DATA_HOME / "applications" / "winebottle"
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+OVERRIDE_RE = re.compile(r"^[A-Za-z0-9_.*-]+=[nbd,]*$")
+ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+DESKTOP_RE = re.compile(r"^\d{3,5}x\d{3,5}$")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+HIDDEN_PROGRAMS = re.compile(
+    r"uninstall|desinstal|remove|readme|leia-?me|help|ajuda|manual|website|site|license|licen",
+    re.I)
+
+# key: (title, description, symbolic icon)
+PRESETS = {
+    "default": ("Padrão", "Uso geral, com Windows 10", "applications-system-symbolic"),
+    "gaming": ("Jogos", "Direct3D via Vulkan e mouse capturado", "input-gaming-symbolic"),
+    "office": ("Escritório", "Estável para apps de produtividade", "x-office-document-symbolic"),
+    "legacy": ("Legado", "Windows 7, para programas antigos", "document-open-recent-symbolic"),
+}
+WINVERS = [
+    ("win11", "Windows 11"), ("win10", "Windows 10"), ("win81", "Windows 8.1"),
+    ("win8", "Windows 8"), ("win7", "Windows 7"), ("vista", "Windows Vista"),
+    ("winxp64", "Windows XP 64 bits"), ("winxp", "Windows XP"),
+]
+RENDERERS = [("vulkan", "Vulkan"), ("gl", "OpenGL"), ("gdi", "GDI (software)")]
+DEBUG_LEVELS = [
+    ("-all", "Desligado"),
+    ("err+all,fixme-all", "Somente erros"),
+    ("+seh,+loaddll,err+all", "Detalhado"),
+]
+TOOLS = [
+    ("config", "Configuração do Wine", "Bibliotecas, áudio, gráficos e unidades", "preferences-system-symbolic"),
+    ("explorer", "Explorador de arquivos", "Navegue pelas unidades da garrafa", "system-file-manager-symbolic"),
+    ("taskmgr", "Gerenciador de tarefas", "Veja e encerre processos do Windows", "utilities-system-monitor-symbolic"),
+    ("regedit", "Editor do Registro", "Edite o registro do Windows", "document-edit-symbolic"),
+    ("control", "Painel de controle", "Programas instalados, controles e mais", "applications-system-symbolic"),
+]
+# id from `winebottle doctor --porcelain` -> (label, hint)
+DOCTOR_TEXT = {
+    "wine": ("Motor Wine instalado", "Reinstale o pacote wine-1.0."),
+    "win64": ("Programas de 64 bits", "O pacote está incompleto; reinstale-o."),
+    "wow64": ("Programas de 32 bits (WoW64)", "Programas de 32 bits não vão rodar; reinstale o pacote."),
+    "vulkan": ("Biblioteca Vulkan", "Instale libvulkan1 e o driver Vulkan da sua placa de vídeo."),
+    "vkdev": ("Placa de vídeo com Vulkan", "Instale mesa-vulkan-drivers (ou o driver NVIDIA) e vulkan-tools."),
+    "opengl": ("OpenGL", "Instale libgl1."),
+    "gst": ("Vídeo dentro dos programas (GStreamer)", "Instale gstreamer1.0-plugins-base e gstreamer1.0-plugins-good."),
+    "audio": ("Áudio (PulseAudio/PipeWire)", "Instale libpulse0 ou pipewire-pulse."),
+    "ntsync": ("Sincronização rápida (ntsync)", "Opcional: com kernel 6.14+, rode “sudo modprobe ntsync” para mais desempenho em jogos."),
+    "display": ("Sessão gráfica", "Abra o programa a partir de uma sessão gráfica."),
+    "disk": ("Mais de 5 GB livres", "Libere espaço em disco."),
+}
+
+# Loaded above user priority: Ubuntu's libadwaita (Yaru) sets the accent
+# at a higher priority than a normal application style, and full user
+# themes in ~/.config/gtk-4.0 would hide the selected preset card.
+# Themes that hard-code their own accent still keep it.
+OVERRIDE_CSS = """
+:root {
+  --accent-bg-color: #a3284f;
+  --accent-fg-color: white;
+  --accent-color: oklab(from var(--accent-bg-color) var(--standalone-color-oklab));
+}
+button.card.preset-card { padding: 14px; border-radius: 14px; }
+button.card.preset-card:checked {
+  background: alpha(var(--accent-bg-color), 0.12);
+  box-shadow: inset 0 0 0 2px var(--accent-bg-color);
+}
+"""
+
+CSS = """
+.preset-badge {
+  color: white;
+  border-radius: 10px;
+  padding: 7px;
+}
+.preset-badge.large {
+  border-radius: 30px;
+  padding: 24px;
+  box-shadow: 0 8px 22px alpha(black, 0.18), inset 0 1px alpha(white, 0.25);
+}
+.preset-badge.medium { border-radius: 14px; padding: 11px; }
+.preset-default { background: linear-gradient(135deg, #cc4775, #7a1634); }
+.preset-gaming  { background: linear-gradient(135deg, #8a6cff, #3f2bb5); }
+.preset-office  { background: linear-gradient(135deg, #3ba6f2, #1a5cb0); }
+.preset-legacy  { background: linear-gradient(135deg, #f0b429, #b8600c); }
+
+.hero-title { font-size: 26pt; font-weight: 800; }
+
+flowbox.app-grid > flowboxchild {
+  border-radius: 16px;
+  padding: 14px 6px 10px 6px;
+}
+flowbox.app-grid > flowboxchild:hover { background: alpha(currentColor, 0.07); }
+flowbox.app-grid > flowboxchild:active { background: alpha(currentColor, 0.12); }
+.app-icon {
+  border-radius: 14px;
+  padding: 10px;
+  background: alpha(var(--accent-bg-color), 0.12);
+  color: var(--accent-color);
+}
+
+.drop-hint { padding: 6px 14px; }
+"""
+
+
+# ---------------------------------------------------------------------------
+# Model
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Bottle:
+    name: str
+    path: Path
+    conf: dict = field(default_factory=dict)
+
+    @classmethod
+    def load(cls, path):
+        conf = {}
+        conf_file = path / "bottle.conf"
+        if conf_file.is_file():
+            for line in conf_file.read_text(errors="replace").splitlines():
+                key, sep, value = line.partition("=")
+                if sep:
+                    conf[key] = value
+        return cls(path.name, path, conf)
+
+    @property
+    def drive_c(self):
+        return self.path / "prefix" / "drive_c"
+
+    @property
+    def preset(self):
+        preset = self.conf.get("preset", "default")
+        return preset if preset in PRESETS else "default"
+
+    @property
+    def winver(self):
+        return self.conf.get("winver", "win10")
+
+    @property
+    def summary(self):
+        return f"{label_for(WINVERS, self.winver)} · {PRESETS[self.preset][0]}"
+
+    def program_roots(self):
+        """(folder, recursive, winemenubuilder subfolder) where installers put shortcuts."""
+        roots = [(self.drive_c / "ProgramData/Microsoft/Windows/Start Menu/Programs", True, "Programs")]
+        users = self.drive_c / "users"
+        if users.is_dir():
+            for user in sorted(users.iterdir()):
+                roots.append((user / "AppData/Roaming/Microsoft/Windows/Start Menu/Programs", True, "Programs"))
+                # Often a link to the real desktop folder: only its top level
+                roots.append((user / "Desktop", False, None))
+        return roots
+
+    def watch_roots(self):
+        """Folders whose changes may change the program list (folder, recursive)."""
+        roots = [(root, recursive) for root, recursive, _menu in self.program_roots()]
+        # winemenubuilder writes the menu entries and icons a moment after the shortcut
+        roots.append((DATA_HOME / "applications/wine/Programs", True))
+        roots.append((APPS_DIR, False))
+        return roots
+
+    def programs(self):
+        """(title, target, icon) for Start Menu and desktop programs and winebottle shortcuts."""
+        found = {}
+        for root, recursive, menu_dir in self.program_roots():
+            if not root.is_dir():
+                continue
+            for lnk in sorted(root.rglob("*.lnk") if recursive else root.glob("*.lnk")):
+                if HIDDEN_PROGRAMS.search(lnk.stem):
+                    continue
+                icon = None
+                if menu_dir:
+                    # winemenubuilder mirrors the Start Menu and extracts each program's icon
+                    rel = lnk.relative_to(root).with_suffix(".desktop")
+                    icon = self._menu_icon(DATA_HOME / "applications/wine" / menu_dir / rel)
+                found.setdefault(lnk.stem.lower(), (lnk.stem, str(lnk), icon))
+        for desktop in APPS_DIR.glob(f"{self.name}--*.desktop"):
+            title, target = desktop_entry(desktop)
+            if title and target:
+                found.setdefault(title.lower(), (title, target, None))
+        return sorted(found.values(), key=lambda item: item[0].lower())
+
+    def _menu_icon(self, desktop):
+        """Icon of a winemenubuilder entry, only if it belongs to this bottle."""
+        try:
+            text = desktop.read_text(errors="replace")
+        except OSError:
+            return None
+        if str(self.path / "prefix") not in text:
+            return None
+        match = re.search(r"^Icon=(.+)$", text, re.M)
+        return match.group(1).strip() if match else None
+
+
+def desktop_entry(path):
+    title = target = None
+    try:
+        for line in path.read_text(errors="replace").splitlines():
+            if line.startswith("Name="):
+                title = line[5:]
+            elif line.startswith("Exec="):
+                argv = shlex.split(line[5:])
+                if len(argv) >= 4 and argv[1] == "run":
+                    target = argv[3]
+    except (OSError, ValueError):
+        pass
+    return title, target
+
+
+def load_bottles():
+    if not BOTTLES_DIR.is_dir():
+        return []
+    return [Bottle.load(p) for p in sorted(BOTTLES_DIR.iterdir(), key=lambda p: p.name.lower())
+            if (p / "prefix").is_dir()]
+
+
+def default_bottle():
+    try:
+        return (BOTTLES_DIR / ".default").read_text().strip() or "default"
+    except OSError:
+        return "default"
+
+
+def label_for(options, key):
+    return dict(options).get(key, key)
+
+
+# ---------------------------------------------------------------------------
+# Running the command line tool
+# ---------------------------------------------------------------------------
+
+def run_cli(args, callback=None):
+    """Run `winebottle ARGS` in a thread; callback(rc, output) on the main loop."""
+    def worker():
+        try:
+            proc = subprocess.run([CLI, *args], capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL)
+            rc, out = proc.returncode, proc.stdout + proc.stderr
+        except OSError as err:
+            rc, out = 127, str(err)
+        if callback:
+            GLib.idle_add(callback, rc, ANSI_RE.sub("", out).strip())
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def launch(args, on_exit=None):
+    """Start `winebottle ARGS` detached (programs keep running if the GUI closes).
+
+    on_exit() runs on the main loop when the program ends, e.g. to pick up
+    what an installer or uninstaller changed."""
+    proc = subprocess.Popen([CLI, *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+    if on_exit:
+        def wait():
+            proc.wait()
+            GLib.idle_add(on_exit)
+        threading.Thread(target=wait, daemon=True).start()
+
+
+class FolderWatcher:
+    """Calls back when anything is added to or removed from a set of folders.
+
+    It compares folder modification times every interval_ms instead of
+    using inotify: when the per-user inotify watch limit is used up (common
+    with IDEs and file indexers) GIO monitors fail silently and never fire,
+    while a few dozen stat() calls per interval always work."""
+
+    def __init__(self, roots, callback, interval_ms=1500):
+        self.roots = roots
+        self.callback = callback
+        self._state = self._snapshot()
+        self._timer = GLib.timeout_add(interval_ms, self._poll)
+
+    def _snapshot(self):
+        state = []
+        for root, recursive in self.roots:
+            if not recursive:
+                state.append(self._mtime(root))
+                continue
+            for folder, dirs, _files in os.walk(root):
+                dirs.sort()
+                state.append((folder, self._mtime(folder)))
+        return state
+
+    @staticmethod
+    def _mtime(path):
+        try:
+            return os.stat(path).st_mtime_ns
+        except OSError:
+            return None
+
+    def _poll(self):
+        state = self._snapshot()
+        if state != self._state:
+            self._state = state
+            self.callback()
+        return GLib.SOURCE_CONTINUE
+
+    def stop(self):
+        if self._timer:
+            GLib.source_remove(self._timer)
+            self._timer = 0
+
+
+def last_line(text):
+    lines = [l for l in text.splitlines() if l.strip()]
+    line = lines[-1] if lines else "erro desconhecido"
+    return re.sub(r"^(error|warning):\s*", "", line)
+
+
+# ---------------------------------------------------------------------------
+# Small widget helpers
+# ---------------------------------------------------------------------------
+
+class GObjectBlock:
+    """with GObjectBlock(obj, handler): change obj without running that handler."""
+
+    def __init__(self, obj, handler):
+        self.obj, self.handler = obj, handler
+
+    def __enter__(self):
+        self.obj.handler_block(self.handler)
+
+    def __exit__(self, *_exc):
+        self.obj.handler_unblock(self.handler)
+
+
+def preset_badge(preset, size, extra=None):
+    box = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER,
+                  css_classes=["preset-badge", f"preset-{preset}"] + ([extra] if extra else []))
+    box.append(Gtk.Image(icon_name=PRESETS[preset][2], pixel_size=size))
+    return box
+
+
+def program_icon(icon_ref):
+    """The program's own icon (from Wine's menu builder), or a generic tile."""
+    if icon_ref:
+        if icon_ref.startswith("/") and Path(icon_ref).is_file():
+            return Gtk.Image(file=icon_ref, pixel_size=52, halign=Gtk.Align.CENTER)
+        theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        if not icon_ref.startswith("/") and theme.has_icon(icon_ref):
+            return Gtk.Image(icon_name=icon_ref, pixel_size=52, halign=Gtk.Align.CENTER)
+    return Gtk.Image(icon_name="application-x-executable-symbolic", pixel_size=32,
+                     halign=Gtk.Align.CENTER, css_classes=["app-icon"])
+
+
+def combo_row(title, subtitle, options, current, on_change, fallback=None):
+    row = Adw.ComboRow(title=title)
+    if subtitle:
+        row.set_subtitle(subtitle)
+    keys = [key for key, _ in options]
+    row.set_model(Gtk.StringList.new([label for _, label in options]))
+    if current not in keys:
+        current = fallback if fallback in keys else keys[0]
+    row.set_selected(keys.index(current))
+    row.connect("notify::selected", lambda r, _p: on_change(keys[r.get_selected()]))
+    return row
+
+
+def suffix_button(label, css=None, callback=None):
+    button = Gtk.Button(label=label, valign=Gtk.Align.CENTER)
+    for cls in css or []:
+        button.add_css_class(cls)
+    if callback:
+        button.connect("clicked", lambda *_: callback())
+    return button
+
+
+def windows_filters():
+    programs = Gtk.FileFilter(name="Programas do Windows")
+    for suffix in ("exe", "msi", "bat", "cmd", "lnk", "msp"):
+        programs.add_suffix(suffix)
+    everything = Gtk.FileFilter(name="Todos os arquivos")
+    everything.add_pattern("*")
+    store = Gio.ListStore.new(Gtk.FileFilter)
+    store.append(programs)
+    store.append(everything)
+    return store, programs
+
+
+# ---------------------------------------------------------------------------
+# New bottle dialog
+# ---------------------------------------------------------------------------
+
+class NewBottleDialog(Adw.Dialog):
+    def __init__(self, win):
+        super().__init__(title="Nova garrafa", content_width=540, content_height=660)
+        self.win = win
+        self.preset = "default"
+        self.winver = "win10"
+
+        self.cancel_button = Gtk.Button(label="Cancelar")
+        self.cancel_button.connect("clicked", lambda *_: self.close())
+        self.create_button = Gtk.Button(label="Criar", css_classes=["suggested-action"], sensitive=False)
+        self.create_button.connect("clicked", lambda *_: self._create())
+        header = Adw.HeaderBar(show_start_title_buttons=False, show_end_title_buttons=False)
+        header.pack_start(self.cancel_button)
+        header.pack_end(self.create_button)
+
+        page = Adw.PreferencesPage()
+
+        name_group = Adw.PreferencesGroup(
+            description="Use letras, números, “.”, “_” ou “-”. Ex.: jogos, office-2016")
+        self.name_row = Adw.EntryRow(title="Nome da garrafa")
+        self.name_row.connect("changed", lambda *_: self._validate())
+        self.name_row.connect("entry-activated", lambda *_: self._create())
+        name_group.add(self.name_row)
+        page.add(name_group)
+
+        preset_group = Adw.PreferencesGroup(
+            title="Finalidade",
+            description="Aplica as configurações recomendadas. Tudo pode ser mudado depois.")
+        grid = Gtk.Grid(column_spacing=12, row_spacing=12, column_homogeneous=True)
+        first = None
+        for index, (key, (title, desc, _icon)) in enumerate(PRESETS.items()):
+            card = Gtk.ToggleButton(css_classes=["card", "preset-card"])
+            if first:
+                card.set_group(first)
+            else:
+                first = card
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            badge = preset_badge(key, 24, "medium")
+            badge.set_halign(Gtk.Align.START)
+            inner.append(badge)
+            inner.append(Gtk.Label(label=title, xalign=0, css_classes=["heading"]))
+            inner.append(Gtk.Label(label=desc, xalign=0, wrap=True, css_classes=["caption", "dim-label"]))
+            card.set_child(inner)
+            card.connect("toggled", self._on_preset_toggled, key)
+            grid.attach(card, index % 2, index // 2, 1, 1)
+        preset_group.add(grid)
+        page.add(preset_group)
+
+        winver_group = Adw.PreferencesGroup()
+        self.winver_row = combo_row("Versão do Windows", "Versão informada aos programas",
+                                    WINVERS, self.winver, self._set_winver)
+        winver_group.add(self.winver_row)
+        page.add(winver_group)
+        first.set_active(True)
+
+        progress = Adw.StatusPage(
+            title="Preparando a garrafa…",
+            description="Criando o ambiente Windows.\nNa primeira vez isso pode levar cerca de um minuto.")
+        progress.set_child(Adw.Spinner(width_request=48, height_request=48, halign=Gtk.Align.CENTER))
+
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self.stack.add_named(page, "form")
+        self.stack.add_named(progress, "progress")
+
+        view = Adw.ToolbarView()
+        view.add_top_bar(header)
+        view.set_content(self.stack)
+        self.set_child(view)
+        self.set_focus(self.name_row)
+
+    def _set_winver(self, key):
+        self.winver = key
+
+    def _on_preset_toggled(self, button, key):
+        if not button.get_active():
+            return
+        self.preset = key
+        # The legacy preset targets Windows 7; mirror that in the form
+        keys = [k for k, _ in WINVERS]
+        self.winver_row.set_selected(keys.index("win7" if key == "legacy" else "win10"))
+
+    def _valid_name(self):
+        name = self.name_row.get_text().strip()
+        return name if NAME_RE.match(name) and name not in self.win.bottles else None
+
+    def _validate(self):
+        name = self.name_row.get_text().strip()
+        valid = self._valid_name() is not None
+        if name and not valid:
+            self.name_row.add_css_class("error")
+        else:
+            self.name_row.remove_css_class("error")
+        self.create_button.set_sensitive(valid)
+
+    def _create(self):
+        name = self._valid_name()
+        if not name:
+            return
+        self.stack.set_visible_child_name("progress")
+        self.cancel_button.set_sensitive(False)
+        self.create_button.set_sensitive(False)
+        self.set_can_close(False)
+        run_cli(["create", name, "--winver", self.winver, "--preset", self.preset],
+                lambda rc, out: self._done(name, rc, out))
+
+    def _done(self, name, rc, out):
+        self.set_can_close(True)
+        self.close()
+        if rc == 0:
+            self.win.reload(select=name)
+            self.win.toast(f"Garrafa “{name}” pronta")
+        else:
+            self.win.reload()
+            self.win.toast(f"Não foi possível criar a garrafa: {last_line(out)}")
+
+
+# ---------------------------------------------------------------------------
+# System check dialog
+# ---------------------------------------------------------------------------
+
+class DoctorDialog(Adw.Dialog):
+    def __init__(self):
+        super().__init__(title="Verificação do sistema", content_width=560, content_height=640)
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        waiting = Adw.StatusPage(title="Verificando…")
+        waiting.set_child(Adw.Spinner(width_request=40, height_request=40, halign=Gtk.Align.CENTER))
+        self.stack.add_named(waiting, "waiting")
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        view.set_content(self.stack)
+        self.set_child(view)
+        run_cli(["doctor", "--porcelain"], self._fill)
+
+    def _fill(self, _rc, out):
+        # The output is stripped, so the last line may have lost its empty hint
+        rows = [(line.split("\t") + [""])[:4] for line in out.splitlines()
+                if line.startswith(("ok\t", "warn\t"))]
+        passed = sum(1 for r in rows if r[0] == "ok")
+        page = Adw.PreferencesPage()
+        if passed == len(rows):
+            header = "Tudo pronto para rodar programas do Windows"
+        else:
+            header = f"{passed} de {len(rows)} verificações aprovadas"
+        group = Adw.PreferencesGroup(title=header,
+                                     description="Os avisos indicam o que instalar para melhorar a compatibilidade.")
+        for status, check_id, label, hint in rows:
+            title, pt_hint = DOCTOR_TEXT.get(check_id, (label, hint))
+            row = Adw.ActionRow(title=title)
+            if status == "ok":
+                icon = Gtk.Image(icon_name="emblem-ok-symbolic", css_classes=["success"])
+            else:
+                icon = Gtk.Image(icon_name="dialog-warning-symbolic", css_classes=["warning"])
+                row.set_subtitle(pt_hint)
+            row.add_prefix(icon)
+            group.add(row)
+        page.add(group)
+        self.stack.add_named(page, "result")
+        self.stack.set_visible_child_name("result")
+
+
+# ---------------------------------------------------------------------------
+# Bottle page
+# ---------------------------------------------------------------------------
+
+class BottlePage(Adw.Bin):
+    def __init__(self, win, bottle, is_default):
+        super().__init__()
+        self.win = win
+        self.bottle = bottle
+        self.busy = 0
+        self._dpi_timer = 0
+        self._programs_widget = None
+        self._programs_key = None
+
+        header = Adw.HeaderBar()
+        self.spinner = Adw.Spinner(visible=False, tooltip_text="Aplicando configurações…")
+        header.pack_end(self.spinner)
+
+        page = Adw.PreferencesPage()
+        page.add(self._hero())
+        page.add(self._programs())
+        page.add(self._compatibility())
+        page.add(self._tools())
+        page.add(self._advanced())
+        page.add(self._manage(is_default))
+
+        view = Adw.ToolbarView()
+        view.add_top_bar(header)
+        view.set_content(page)
+        self.set_child(view)
+        self._measure_size()
+        self.watcher = FolderWatcher(bottle.watch_roots(), self.refresh_programs)
+
+    def shutdown(self):
+        """Stop watching the disk; called when the page is replaced."""
+        self.watcher.stop()
+        if self._dpi_timer:
+            GLib.source_remove(self._dpi_timer)
+            self._dpi_timer = 0
+
+    # -- sections ----------------------------------------------------------
+
+    def _hero(self):
+        group = Adw.PreferencesGroup()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=12, margin_bottom=6)
+        box.append(preset_badge(self.bottle.preset, 56, "large"))
+        title = Gtk.Label(label=self.bottle.name, css_classes=["hero-title"], margin_top=12,
+                          ellipsize=Pango.EllipsizeMode.END)
+        box.append(title)
+        self.subtitle = Gtk.Label(label=self.bottle.summary, css_classes=["dim-label"])
+        box.append(self.subtitle)
+
+        # Wraps onto two lines on narrow (mobile) widths
+        buttons = Adw.WrapBox(child_spacing=12, line_spacing=12, halign=Gtk.Align.CENTER,
+                              justify=Adw.JustifyMode.NONE, align=0.5, margin_top=18)
+        run = Gtk.Button(css_classes=["pill", "suggested-action"])
+        run.set_child(Adw.ButtonContent(icon_name="media-playback-start-symbolic", label="Executar programa…"))
+        run.connect("clicked", lambda *_: self.win.pick_and_run())
+        drive = Gtk.Button(css_classes=["pill"])
+        drive.set_child(Adw.ButtonContent(icon_name="drive-harddisk-symbolic", label="Unidade C:"))
+        drive.connect("clicked", lambda *_: self._open_drive_c())
+        buttons.append(run)
+        buttons.append(drive)
+        box.append(buttons)
+        box.append(Gtk.Label(label="Ou arraste um .exe ou .msi para esta janela",
+                             css_classes=["caption", "dim-label"], margin_top=8))
+        group.add(box)
+        return group
+
+    def _programs(self):
+        self.programs_group = Adw.PreferencesGroup(title="Programas")
+        self.refresh_programs()
+        return self.programs_group
+
+    def refresh_programs(self):
+        """Rebuild the program grid if what is installed changed."""
+        programs = self.bottle.programs()
+        if programs == self._programs_key:
+            return
+        self._programs_key = programs
+        group = self.programs_group
+        if self._programs_widget is not None:
+            group.remove(self._programs_widget)
+
+        if not programs:
+            row = Adw.ActionRow(
+                title="Nenhum programa instalado ainda",
+                subtitle="Execute um instalador e os programas aparecem aqui automaticamente.")
+            row.add_prefix(Gtk.Image(icon_name="folder-download-symbolic"))
+            group.set_description(None)
+            group.add(row)
+            self._programs_widget = row
+            return
+
+        group.set_description("Clique para abrir · botão direito para criar atalho no menu")
+        flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
+                           min_children_per_line=2, max_children_per_line=6,
+                           column_spacing=6, row_spacing=6, activate_on_single_click=True,
+                           css_classes=["app-grid"])
+        for title, target, icon in programs:
+            flow.append(self._program_tile(title, target, icon))
+        flow.connect("child-activated",
+                     lambda _f, child: self.win.run_program(self.bottle.name, child.target, child.title))
+        group.add(flow)
+        self._programs_widget = flow
+
+    def _program_tile(self, title, target, icon_ref):
+        child = Gtk.FlowBoxChild(tooltip_text=title)
+        child.title, child.target = title, target
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        icon = program_icon(icon_ref)
+        label = Gtk.Label(label=title, wrap=True, lines=2, justify=Gtk.Justification.CENTER,
+                          ellipsize=Pango.EllipsizeMode.END, max_width_chars=14,
+                          wrap_mode=Pango.WrapMode.WORD_CHAR)
+        box.append(icon)
+        box.append(label)
+        child.set_child(box)
+
+        # A child of the box, so it is disposed together with the tile
+        popover = Gtk.Popover(has_arrow=True)
+        box.append(popover)
+        menu = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        for text, action in (("Abrir", lambda: self.win.run_program(self.bottle.name, target, title)),
+                             ("Adicionar ao menu de aplicativos", lambda: self._add_shortcut(title, target))):
+            item = Gtk.Button(label=text, css_classes=["flat"])
+            item.get_child().set_xalign(0)
+            item.connect("clicked", lambda _b, a=action: (popover.popdown(), a()))
+            menu.append(item)
+        popover.set_child(menu)
+        click = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
+        click.connect("pressed", lambda *_: popover.popup())
+        child.add_controller(click)
+        return child
+
+    def _compatibility(self):
+        conf = self.bottle.conf
+        group = Adw.PreferencesGroup(title="Compatibilidade")
+
+        group.add(combo_row("Versão do Windows", "Versão informada aos programas",
+                            WINVERS, self.bottle.winver, lambda v: self._apply("winver", v),
+                            fallback="win10"))
+        group.add(combo_row("Renderizador Direct3D", "Vulkan costuma ser mais rápido em jogos",
+                            RENDERERS, conf.get("renderer", "gl"), lambda v: self._apply("renderer", v),
+                            fallback="gl"))
+
+        self.system_fonts = Adw.SwitchRow(
+            title="Fontes do sistema",
+            subtitle=self._fonts_subtitle(conf.get("font"), conf.get("dpi")),
+            active=conf.get("fonts") == "system")
+        self.system_fonts.connect("notify::active", self._on_system_fonts)
+        group.add(self.system_fonts)
+        if conf.get("fonts") != "system":
+            # Show which font would be used before it is turned on
+            run_cli(["system-font"], self._show_system_font)
+
+        self.smoothing = Adw.SwitchRow(title="Suavização de fontes", subtitle="Texto mais nítido (ClearType)",
+                                       active=conf.get("fontsmoothing", "on") == "on")
+        self._smoothing_handler = self.smoothing.connect(
+            "notify::active", lambda r, _p: self._apply("fontsmoothing", "on" if r.get_active() else "off"))
+        group.add(self.smoothing)
+
+        desktop = conf.get("desktop", "")
+        expander = Adw.ExpanderRow(title="Área de trabalho virtual",
+                                   subtitle="Roda os programas dentro de uma única janela",
+                                   show_enable_switch=True, enable_expansion=bool(desktop))
+        self.resolution = Adw.EntryRow(title="Resolução (largura×altura)", text=desktop or "1920x1080",
+                                       show_apply_button=True)
+        self.resolution.connect("apply", lambda *_: self._apply_desktop(True))
+        expander.add_row(self.resolution)
+        expander.connect("notify::enable-expansion",
+                         lambda r, _p: self._apply_desktop(r.get_enable_expansion()))
+        group.add(expander)
+
+        self.dpi = Adw.SpinRow.new_with_range(72, 480, 6)
+        self.dpi.set_title("Escala da interface (DPI)")
+        self.dpi.set_subtitle("96 = 100%, 120 = 125%, 144 = 150%, 192 = 200%")
+        self.dpi.set_value(int(conf.get("dpi", "96") or 96))
+        self._dpi_handler = self.dpi.connect("notify::value", self._on_dpi_changed)
+        group.add(self.dpi)
+        return group
+
+    @staticmethod
+    def _fonts_subtitle(font, dpi=None):
+        if not font:
+            return "Mesma fonte e tamanho do sistema nos programas do Windows"
+        family, _sep, size = font.rpartition(" ")
+        text = f"{family} {size.replace('.', ',')} pt"
+        return f"{text} · {dpi} DPI" if dpi else f"Programas do Windows usam {text}, como o sistema"
+
+    def _show_system_font(self, rc, out):
+        parts = out.split("|")
+        if rc == 0 and len(parts) >= 3 and not self.system_fonts.get_active():
+            self.system_fonts.set_subtitle(
+                f"Usar {parts[0]} {parts[1].replace('.', ',')} pt, como o sistema ({parts[2]} DPI)")
+
+    def _on_system_fonts(self, row, _pspec):
+        mode = "system" if row.get_active() else "wine"
+        self._set_busy(1)
+        run_cli(["set", self.bottle.name, "fonts", mode], lambda rc, out: self._fonts_applied(mode, rc, out))
+
+    def _fonts_applied(self, mode, rc, out):
+        self._set_busy(-1)
+        if rc != 0:
+            self.win.toast(f"Não foi possível aplicar as fontes: {last_line(out)}")
+            return
+        # The CLI decided the DPI and smoothing; mirror them without re-applying
+        self.bottle = Bottle.load(self.bottle.path)
+        conf = self.bottle.conf
+        with GObjectBlock(self.dpi, self._dpi_handler):
+            self.dpi.set_value(int(conf.get("dpi", "96") or 96))
+        with GObjectBlock(self.smoothing, self._smoothing_handler):
+            self.smoothing.set_active(conf.get("fontsmoothing", "on") == "on")
+        if mode == "system":
+            self.system_fonts.set_subtitle(self._fonts_subtitle(conf.get("font"), conf.get("dpi")))
+            self.win.toast("Fontes do sistema aplicadas · reabra os programas abertos")
+        else:
+            self.system_fonts.set_subtitle(self._fonts_subtitle(None))
+            self.win.toast("Fontes originais do Wine restauradas")
+
+    def _tools(self):
+        group = Adw.PreferencesGroup(title="Ferramentas")
+        for command, title, subtitle, icon in TOOLS:
+            row = Adw.ActionRow(title=title, subtitle=subtitle, activatable=True)
+            row.add_prefix(Gtk.Image(icon_name=icon))
+            row.add_suffix(Gtk.Image(icon_name="adw-external-link-symbolic"))
+            row.connect("activated", lambda _r, c=command, t=title: self._run_tool(c, t))
+            group.add(row)
+        return group
+
+    def _advanced(self):
+        conf = self.bottle.conf
+        group = Adw.PreferencesGroup(title="Avançado")
+
+        group.add(combo_row("Registro de depuração", "Use “Detalhado” para investigar falhas",
+                            DEBUG_LEVELS, conf.get("WINEDEBUG", "-all"), lambda v: self._apply("debug", v),
+                            fallback="-all"))
+
+        overrides = conf.get("overrides", "")
+        override_row = Adw.EntryRow(title="Substituir DLL (ex.: d3d11=n,b)", show_apply_button=True)
+        override_row.connect("apply", lambda r: self._apply_entry(r, "override", OVERRIDE_RE,
+                                                                  "Use o formato dll=n,b"))
+        group.add(override_row)
+        if overrides:
+            current = Adw.ActionRow(title="Substituições ativas", subtitle=overrides.replace(";", " · "),
+                                    subtitle_selectable=True)
+            current.add_prefix(Gtk.Image(icon_name="emblem-system-symbolic"))
+            group.add(current)
+
+        env_row = Adw.EntryRow(title="Variável de ambiente (CHAVE=VALOR)", show_apply_button=True)
+        env_row.connect("apply", lambda r: self._apply_entry(r, "env", ENV_RE, "Use o formato CHAVE=VALOR"))
+        group.add(env_row)
+        return group
+
+    def _manage(self, is_default):
+        name = self.bottle.name
+        group = Adw.PreferencesGroup(title="Gerenciar")
+
+        row = Adw.ActionRow(title="Garrafa padrão",
+                            subtitle="Usada ao abrir arquivos .exe com duplo clique")
+        if is_default:
+            row.add_suffix(Gtk.Image(icon_name="starred-symbolic", css_classes=["accent"]))
+        else:
+            row.add_suffix(suffix_button("Tornar padrão", callback=self._make_default))
+        group.add(row)
+
+        row = Adw.ActionRow(title="Backup", subtitle="Salva a garrafa inteira num arquivo .tar.gz")
+        row.add_suffix(suffix_button("Salvar…", callback=self._backup))
+        group.add(row)
+
+        row = Adw.ActionRow(title="Encerrar programas", subtitle="Fecha tudo o que está rodando nesta garrafa")
+        row.add_suffix(suffix_button("Encerrar", callback=lambda: run_cli(
+            ["kill", name], lambda rc, out: self.win.toast("Programas encerrados"))))
+        group.add(row)
+
+        row = Adw.ActionRow(title="Apagar garrafa", subtitle="Remove a garrafa e todos os programas dela")
+        row.add_suffix(suffix_button("Apagar…", css=["destructive-action"], callback=self._confirm_delete))
+        group.add(row)
+        return group
+
+    # -- actions -----------------------------------------------------------
+
+    def _set_busy(self, delta):
+        self.busy += delta
+        self.spinner.set_visible(self.busy > 0)
+
+    def _apply(self, key, value):
+        self._set_busy(1)
+        run_cli(["set", self.bottle.name, key, value], lambda rc, out: self._applied(key, value, rc, out))
+
+    def _applied(self, key, value, rc, out):
+        self._set_busy(-1)
+        if rc != 0:
+            self.win.toast(f"Não foi possível aplicar: {last_line(out)}")
+            return
+        if key == "winver":
+            self.bottle.conf["winver"] = value
+            self.subtitle.set_label(self.bottle.summary)
+            self.win.refresh_sidebar()
+
+    def _apply_entry(self, row, key, pattern, error):
+        text = row.get_text().strip()
+        if not pattern.match(text):
+            row.add_css_class("error")
+            self.win.toast(error)
+            return
+        row.remove_css_class("error")
+        row.set_text("")
+        self._apply(key, text)
+        self.win.toast("Configuração aplicada")
+
+    def _apply_desktop(self, enabled):
+        if not enabled:
+            self._apply("desktop", "off")
+            return
+        size = self.resolution.get_text().strip().lower().replace("×", "x")
+        if not DESKTOP_RE.match(size):
+            self.resolution.add_css_class("error")
+            self.win.toast("Use o formato 1920x1080")
+            return
+        self.resolution.remove_css_class("error")
+        self._apply("desktop", size)
+
+    def _on_dpi_changed(self, row, _pspec):
+        if self._dpi_timer:
+            GLib.source_remove(self._dpi_timer)
+
+        def fire():
+            self._dpi_timer = 0
+            self._apply("dpi", str(int(row.get_value())))
+            return GLib.SOURCE_REMOVE
+        self._dpi_timer = GLib.timeout_add(700, fire)
+
+    def _run_tool(self, command, title):
+        # e.g. uninstalling from the Control Panel removes Start Menu entries
+        launch([command, self.bottle.name], on_exit=self.refresh_programs)
+        self.win.toast(f"Abrindo {title}…")
+
+    def _open_drive_c(self):
+        Gtk.FileLauncher.new(Gio.File.new_for_path(str(self.bottle.drive_c))).launch(self.win, None, None)
+
+    def _add_shortcut(self, title, target):
+        run_cli(["shortcut", self.bottle.name, target, title],
+                lambda rc, out: self.win.toast(
+                    f"“{title}” adicionado ao menu de aplicativos" if rc == 0
+                    else f"Não foi possível criar o atalho: {last_line(out)}"))
+
+    def _make_default(self):
+        run_cli(["default", self.bottle.name], lambda rc, out: self.win.reload(select=self.bottle.name))
+
+    def _backup(self):
+        dialog = Gtk.FileDialog(title="Salvar backup",
+                                initial_name=f"{self.bottle.name}-{time.strftime('%Y%m%d')}.winebottle.tar.gz")
+
+        def done(dlg, result):
+            try:
+                file = dlg.save_finish(result)
+            except GLib.Error:
+                return
+            self.win.toast("Criando backup…")
+            run_cli(["backup", self.bottle.name, file.get_path()],
+                    lambda rc, out: self.win.toast(
+                        "Backup concluído" if rc == 0 else f"Falha no backup: {last_line(out)}"))
+        dialog.save(self.win, None, done)
+
+    def _confirm_delete(self):
+        name = self.bottle.name
+        alert = Adw.AlertDialog(
+            heading=f"Apagar “{name}”?",
+            body="A garrafa e todos os programas e arquivos dentro dela serão removidos. "
+                 "Isso não pode ser desfeito.")
+        alert.add_response("cancel", "Cancelar")
+        alert.add_response("delete", "Apagar")
+        alert.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        alert.set_default_response("cancel")
+        alert.set_close_response("cancel")
+
+        def on_response(_alert, response):
+            if response == "delete":
+                run_cli(["delete", name, "--yes"], lambda rc, out: (
+                    self.win.reload(),
+                    self.win.toast(f"Garrafa “{name}” apagada" if rc == 0
+                                   else f"Não foi possível apagar: {last_line(out)}")))
+        alert.connect("response", on_response)
+        alert.present(self.win)
+
+    def _measure_size(self):
+        def worker():
+            try:
+                out = subprocess.run(["du", "-sh", str(self.bottle.path)], capture_output=True,
+                                     text=True).stdout.split("\t")[0]
+            except OSError:
+                return
+            if out:
+                GLib.idle_add(lambda: self.subtitle.set_label(f"{self.bottle.summary} · {out}"))
+        threading.Thread(target=worker, daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
+# Main window
+# ---------------------------------------------------------------------------
+
+class BottlesWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Wine 1.0 Garrafas")
+        self.set_default_size(1080, 760)
+        self.set_size_request(360, 480)
+        self.bottles = {}
+        self.current = None
+        self._rows = {}
+        self._rebuild = True
+
+        self.split = Adw.NavigationSplitView(min_sidebar_width=250, max_sidebar_width=300)
+        self.toasts = Adw.ToastOverlay(child=self.split)
+        self.set_content(self.toasts)
+
+        breakpoint = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 680sp"))
+        breakpoint.add_setter(self.split, "collapsed", True)
+        self.add_breakpoint(breakpoint)
+
+        self._build_sidebar()
+        self.content = Adw.NavigationPage(title="Wine 1.0", tag="content")
+        self.split.set_content(self.content)
+        self._install_actions(app)
+        self._install_drop_target()
+        # Catch changes made outside the app (another installer, the terminal)
+        self.connect("notify::is-active", lambda w, _p: w.is_active() and w.refresh_programs())
+        self.connect("close-request", self._on_close)
+        self.reload()
+        # Fix menu entries that installers created with an older Wine
+        run_cli(["repair-menus"])
+
+    def _on_close(self, *_args):
+        self._set_page(Adw.Bin())
+        return False
+
+    # -- layout ------------------------------------------------------------
+
+    def _build_sidebar(self):
+        header = Adw.HeaderBar()
+        add = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Nova garrafa (Ctrl+N)",
+                         action_name="win.new-bottle")
+        header.pack_start(add)
+
+        menu = Gio.Menu()
+        menu.append("Executar programa…", "win.run")
+        menu.append("Restaurar backup…", "win.restore")
+        menu.append("Verificação do sistema", "win.doctor")
+        about = Gio.Menu()
+        about.append("Sobre o Wine 1.0", "win.about")
+        menu.append_section(None, about)
+        header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu,
+                                       primary=True, tooltip_text="Menu principal"))
+
+        self.sidebar_list = Gtk.ListBox(css_classes=["navigation-sidebar"])
+        self.sidebar_list.connect("row-selected", self._on_row_selected)
+        self.sidebar_list.connect("row-activated", lambda *_: self.split.set_show_content(True))
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True,
+                                    child=self.sidebar_list)
+
+        view = Adw.ToolbarView(content=scroll)
+        view.add_top_bar(header)
+        self.split.set_sidebar(Adw.NavigationPage(title="Garrafas", tag="sidebar", child=view))
+
+    def _sidebar_row(self, bottle, is_default):
+        row = Gtk.ListBoxRow(name=bottle.name)
+        box = Gtk.Box(spacing=12, margin_top=6, margin_bottom=6, margin_start=4, margin_end=4)
+        box.append(preset_badge(bottle.preset, 18))
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER, hexpand=True)
+        texts.append(Gtk.Label(label=bottle.name, xalign=0, ellipsize=Pango.EllipsizeMode.END))
+        texts.append(Gtk.Label(label=bottle.summary, xalign=0, ellipsize=Pango.EllipsizeMode.END,
+                               css_classes=["caption", "dim-label"]))
+        box.append(texts)
+        if is_default:
+            box.append(Gtk.Image(icon_name="starred-symbolic", tooltip_text="Garrafa padrão",
+                                 css_classes=["dim-label"]))
+        row.set_child(box)
+        return row
+
+    def _empty_page(self):
+        status = Adw.StatusPage(
+            icon_name=APP_ID,
+            title="Nenhuma garrafa ainda",
+            description="Uma garrafa é um ambiente Windows isolado.\n"
+                        "Crie uma para instalar o seu primeiro programa.")
+        status.set_child(Gtk.Button(label="Criar garrafa", halign=Gtk.Align.CENTER,
+                                    css_classes=["pill", "suggested-action"],
+                                    action_name="win.new-bottle"))
+        view = Adw.ToolbarView(content=status)
+        view.add_top_bar(Adw.HeaderBar())
+        return view
+
+    # -- data --------------------------------------------------------------
+
+    def reload(self, select=None, rebuild=True):
+        bottles = load_bottles()
+        default = default_bottle()
+        self.bottles = {b.name: b for b in bottles}
+
+        target = select or self.current
+        if target not in self.bottles:
+            target = default if default in self.bottles else (bottles[0].name if bottles else None)
+
+        self._rebuild = rebuild
+        self.current = None if rebuild else self.current
+        self.sidebar_list.remove_all()
+        self._rows = {}
+        for bottle in bottles:
+            row = self._sidebar_row(bottle, bottle.name == default)
+            self._rows[bottle.name] = row
+            self.sidebar_list.append(row)
+
+        if target:
+            self.sidebar_list.select_row(self._rows[target])
+        else:
+            self.current = None
+            self.content.set_title("Wine 1.0")
+            self._set_page(self._empty_page())
+        self._rebuild = True
+
+    def refresh_sidebar(self):
+        self.reload(select=self.current, rebuild=False)
+
+    def _on_row_selected(self, _list, row):
+        if row is None:
+            return
+        name = row.get_name()
+        if name == self.current and not self._rebuild:
+            return
+        bottle = self.bottles.get(name)
+        if bottle is None:
+            return
+        self.current = name
+        self.content.set_title(name)
+        self._set_page(BottlePage(self, bottle, name == default_bottle()))
+
+    def _set_page(self, page):
+        old = self.content.get_child()
+        if isinstance(old, BottlePage):
+            old.shutdown()
+        self.content.set_child(page)
+
+    def refresh_programs(self):
+        """Re-read the current bottle's programs (cheap when nothing changed)."""
+        page = self.content.get_child()
+        if isinstance(page, BottlePage):
+            page.refresh_programs()
+
+    # -- actions -----------------------------------------------------------
+
+    def _install_actions(self, app):
+        actions = {
+            "new-bottle": lambda: NewBottleDialog(self).present(self),
+            "run": self.pick_and_run,
+            "restore": self._restore,
+            "doctor": lambda: DoctorDialog().present(self),
+            "about": self._about,
+        }
+        for name, callback in actions.items():
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda *_a, cb=callback: cb())
+            self.add_action(action)
+        app.set_accels_for_action("win.new-bottle", ["<Control>n"])
+        app.set_accels_for_action("win.run", ["<Control>o"])
+
+    def _install_drop_target(self):
+        target = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        target.connect("drop", self._on_drop)
+        self.add_controller(target)
+
+    def _on_drop(self, _target, value, _x, _y):
+        files = [f.get_path() for f in value.get_files() if f.get_path()]
+        for path in files:
+            self.run_file(path)
+        return bool(files)
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=3))
+
+    def run_program(self, bottle, target, title=None):
+        launch(["run", bottle, target], on_exit=self.refresh_programs)
+        self.toast(f"Abrindo {title or Path(target).name}…")
+
+    def run_file(self, path):
+        if not self.current:
+            self.toast("Crie uma garrafa primeiro")
+            return
+        self.run_program(self.current, path)
+
+    def pick_and_run(self):
+        if not self.current:
+            self.toast("Crie uma garrafa primeiro")
+            return
+        filters, default = windows_filters()
+        dialog = Gtk.FileDialog(title=f"Executar em “{self.current}”", filters=filters,
+                                default_filter=default)
+        downloads = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD)
+        if downloads:
+            dialog.set_initial_folder(Gio.File.new_for_path(downloads))
+
+        def done(dlg, result):
+            try:
+                file = dlg.open_finish(result)
+            except GLib.Error:
+                return
+            self.run_file(file.get_path())
+        dialog.open(self, None, done)
+
+    def _restore(self):
+        archives = Gtk.FileFilter(name="Backups de garrafa")
+        archives.add_pattern("*.tar.gz")
+        store = Gio.ListStore.new(Gtk.FileFilter)
+        store.append(archives)
+        dialog = Gtk.FileDialog(title="Restaurar backup", filters=store, default_filter=archives)
+
+        def done(dlg, result):
+            try:
+                file = dlg.open_finish(result)
+            except GLib.Error:
+                return
+            self.toast("Restaurando backup…")
+
+            def restored(rc, out):
+                match = re.search(r"bottle '([^']+)' restored", out)
+                self.reload(select=match.group(1) if match else None)
+                self.toast("Backup restaurado" if rc == 0 else f"Falha ao restaurar: {last_line(out)}")
+            run_cli(["restore", file.get_path()], restored)
+        dialog.open(self, None, done)
+
+    def _about(self):
+        about = Adw.AboutDialog(
+            application_name="Wine 1.0 Garrafas",
+            application_icon=APP_ID,
+            version=VERSION,
+            developer_name=f"Wine 1.0 build {VERSION.rsplit('-', 1)[-1]}",
+            comments="Rode programas do Windows no Linux, cada um na sua própria garrafa.\n"
+                     "Baseado no Wine 12.0-rc2.",
+            website="https://www.winehq.org/",
+            issue_url="https://bugs.winehq.org/",
+            license_type=Gtk.License.LGPL_2_1,
+        )
+        about.present(self)
+
+
+# ---------------------------------------------------------------------------
+# Application
+# ---------------------------------------------------------------------------
+
+class BottlesApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_OPEN)
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        display = Gdk.Display.get_default()
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(display, provider,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        accent = Gtk.CssProvider()
+        accent.load_from_string(OVERRIDE_CSS)
+        Gtk.StyleContext.add_provider_for_display(display, accent,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+        icons = HERE / "icons"
+        if icons.is_dir():
+            Gtk.IconTheme.get_for_display(display).add_search_path(str(icons))
+        quit_action = Gio.SimpleAction.new("quit", None)
+        quit_action.connect("activate", lambda *_: self.quit())
+        self.add_action(quit_action)
+        self.set_accels_for_action("app.quit", ["<Control>q"])
+
+    def do_activate(self):
+        window = self.props.active_window or BottlesWindow(self)
+        window.present()
+
+    def do_open(self, files, _n_files, _hint):
+        self.do_activate()
+        window = self.props.active_window
+        for file in files:
+            if file.get_path():
+                window.run_file(file.get_path())
+
+
+def main():
+    GLib.set_application_name("Wine 1.0 Garrafas")
+    return BottlesApp().run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

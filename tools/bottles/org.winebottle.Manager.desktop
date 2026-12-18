@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Wine 1.0 Bottles
+Name[pt_BR]=Wine 1.0 Garrafas
+GenericName=Windows Compatibility
+GenericName[pt_BR]=Compatibilidade com Windows
+Comment=Run Windows programs, each in its own bottle
+Comment[pt_BR]=Rode programas do Windows, cada um na sua garrafa
+Exec=/opt/wine-1.0/bin/winebottle-gui %F
+Icon=org.winebottle.Manager
+Terminal=false
+StartupNotify=true
+DBusActivatable=false
+Categories=Utility;Emulator;Wine;
+Keywords=wine;windows;exe;msi;bottle;garrafa;
+MimeType=application/x-ms-dos-executable;application/x-msdownload;application/x-msi;application/vnd.microsoft.portable-executable;
